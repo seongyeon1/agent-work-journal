@@ -13,6 +13,12 @@ CORE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SUMMARY="$(cat)"
 [ -z "$SUMMARY" ] && exit 0
 if printf '%s' "$SUMMARY" | head -1 | grep -q "의미 있는 작업 없음"; then exit 0; fi
+# Format guard: a valid summary starts with a "### title" line. Anything else
+# is CLI error output leaking through stdout (session limit, "API Error:
+# Connection closed", rate limit notices, ...) — never record those.
+if ! printf '%s' "$SUMMARY" | sed -n '/[^[:space:]]/{p;q;}' | grep -q '^[[:space:]]*###'; then
+  exit 0
+fi
 
 CLASSIFY=$(python3 "$CORE_DIR/classify-cwd.py" "$CWD" 2>/dev/null || echo '{"category":"private","project":"misc"}')
 CATEGORY=$(printf '%s' "$CLASSIFY" | python3 -c "import json,sys;print(json.load(sys.stdin).get('category','private'))")
@@ -41,14 +47,30 @@ if [ -n "$DAILY_INDEX" ]; then
     "$DAILY_INDEX" "$PROJECT" "$SESSION_ID" "$DATE" "$TIME" "$TITLE_LINE"
 fi
 
+# Mirror work entries to the team repo (no-op unless knowledge_repo is set).
+# Backgrounded: the hook path must not wait on git.
+if [ "$CATEGORY" = "work" ]; then
+  ( bash "$CORE_DIR/sync-activity.sh" >/dev/null 2>&1 & )
+fi
+
 if [ "$CATEGORY" = "work" ] && [ -d "$JOURNAL_DIR/.git" ]; then
   ( cd "$JOURNAL_DIR" || exit 0
     git add journals/ 2>/dev/null
     if ! git diff --cached --quiet 2>/dev/null; then
       TITLE_LINE=$(printf '%s' "$SUMMARY" | head -1 | sed 's/^#* *//')
       git -c commit.gpgsign=false commit -m "${DATE} ${TIME} ${MACHINE} [${PROJECT}]: ${TITLE_LINE}" 2>/dev/null
-      git pull --rebase --autostash 2>/dev/null || true
-      git push 2>/dev/null || true
+      # Commit every turn (local, cheap — keeps per-session history), but
+      # network sync only when a remote exists and at most once per hour.
+      # Per-turn pull/push round-trips were pure overhead (audit finding);
+      # first push needs upstream set once: `git push -u origin <branch>`.
+      if git remote get-url origin >/dev/null 2>&1; then
+        SYNC_MARK=".git/.journal-last-sync"
+        if [ ! -f "$SYNC_MARK" ] || [ -n "$(find "$SYNC_MARK" -mmin +60 2>/dev/null)" ]; then
+          git pull --rebase --autostash 2>/dev/null || true
+          git push 2>/dev/null || true
+          touch "$SYNC_MARK"
+        fi
+      fi
     fi )
 fi
 exit 0
